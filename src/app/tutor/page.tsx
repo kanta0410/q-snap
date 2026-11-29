@@ -1,19 +1,29 @@
 'use client';
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { Video, Phone, Image as ImageIcon, CheckCircle, Send, UploadCloud, FileText, Trash2, BellRing, ZoomIn } from 'lucide-react';
-import { getTutorQuestions, updateQuestionStatus } from '@/app/actions';
+import { Video, Phone, Image as ImageIcon, CheckCircle, Send, UploadCloud, FileText, BellRing, ZoomIn } from 'lucide-react';
+import { getTutorQuestions, updateQuestionStatus, loginTutor, logout, getCurrentSession } from '@/app/actions';
 import { compressImageToBase64 } from '@/lib/utils';
+
+type TutorQuestion = {
+    id: string;
+    status: string;
+    student_grade?: string | null;
+    request_type: string;
+    image_b64?: string | null;
+    meeting_url?: string | null;
+    topic?: string;
+};
 
 export default function TutorDashboard() {
     const [tutorIdInput, setTutorIdInput] = useState('');
     const [passwordInput, setPasswordInput] = useState('');
     const [isLoggedIn, setIsLoggedIn] = useState(false);
-    const [questions, setQuestions] = useState<any[]>([]);
+    const [questions, setQuestions] = useState<TutorQuestion[]>([]);
 
     const [activeTab, setActiveTab] = useState<'pending' | 'in_progress' | 'completed'>('pending');
 
-    const [selectedQuestion, setSelectedQuestion] = useState<any | null>(null);
+    const [selectedQuestion, setSelectedQuestion] = useState<TutorQuestion | null>(null);
     const [replyText, setReplyText] = useState('');
     const [meetingUrl, setMeetingUrl] = useState('');
     const [replyImage, setReplyImage] = useState<File | null>(null);
@@ -25,9 +35,13 @@ export default function TutorDashboard() {
         try {
             const qs = await getTutorQuestions();
             // Map 'resolved' strings to frontend tab names
-            const mappedQs = qs.map(q => ({
-                ...q,
-                status: q.status === 'resolved' ? 'completed' : q.status
+            const mappedQs: TutorQuestion[] = qs.map((q) => ({
+                id: String(q.id),
+                student_grade: q.student_grade == null ? null : String(q.student_grade),
+                request_type: q.request_type == null ? '' : String(q.request_type),
+                status: q.status === 'resolved' ? 'completed' : String(q.status ?? ''),
+                image_b64: q.image_b64 == null ? null : String(q.image_b64),
+                meeting_url: q.meeting_url == null ? null : String(q.meeting_url),
             }));
             setQuestions(mappedQs);
 
@@ -45,47 +59,61 @@ export default function TutorDashboard() {
 
     const handleLogin = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (passwordInput) {
+        try {
+            const user = await loginTutor(tutorIdInput, passwordInput);
+            if (!user.ok) {
+                alert('ログインできません');
+                return;
+            }
+            setTutorIdInput(user.id);
+            setPasswordInput('');
             setIsLoggedIn(true);
             fetchQuestions();
+        } catch {
+            alert('ログインできません');
         }
     };
 
+    const handleLogout = async () => {
+        await logout();
+        setIsLoggedIn(false);
+        setQuestions([]);
+        setSelectedQuestion(null);
+    };
+
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            const session = await getCurrentSession();
+            if (cancelled || session?.role !== 'tutor') return;
+            setTutorIdInput(session.id);
+            setIsLoggedIn(true);
+        })().catch(() => undefined);
+        return () => { cancelled = true; };
+    }, []);
+
     useEffect(() => {
         if (!isLoggedIn) return;
+        fetchQuestions();
         const interval = setInterval(() => fetchQuestions(), 5000);
         return () => clearInterval(interval);
     }, [isLoggedIn]);
 
-    const handleSelectQuestion = (q: any) => {
+    const handleSelectQuestion = (q: TutorQuestion) => {
         setSelectedQuestion(q);
         setReplyText('');
         setMeetingUrl('');
         setReplyImage(null);
     };
 
-    const handleDelete = async (e: React.MouseEvent, id: string) => {
-        e.stopPropagation();
-        const pwd = prompt('削除するには管理者パスワードを入力してください（削除パスワード: admin）');
-        if (pwd === 'admin') {
-            try {
-                // Delete from supabase via action
-                await updateQuestionStatus(id, tutorIdInput, 'deleted_by_admin', { tutor_reply_text: 'Admin Override' });
-                alert('問題を削除しました。');
-                fetchQuestions();
-                if (selectedQuestion?.id === id) setSelectedQuestion(null);
-            } catch (err) { alert('削除エラー'); }
-        }
-    };
-
     const acceptRequestImagesOnly = async () => {
         if (!selectedQuestion) return;
         try {
-            await updateQuestionStatus(selectedQuestion.id, tutorIdInput, 'in_progress');
+            await updateQuestionStatus(selectedQuestion.id, 'in_progress');
             alert('「対応中」にステータス変更しました！画像と解説を作成して返信してください。');
             fetchQuestions();
             setActiveTab('in_progress');
-        } catch (e) { alert('エラーが発生しました'); }
+        } catch { alert('エラーが発生しました'); }
     };
 
     const submitReply = async () => {
@@ -98,7 +126,7 @@ export default function TutorDashboard() {
                 if (replyImage) {
                     imgB64 = await compressImageToBase64(replyImage);
                 }
-                await updateQuestionStatus(selectedQuestion.id, tutorIdInput, 'resolved', {
+                await updateQuestionStatus(selectedQuestion.id, 'resolved', {
                     tutor_reply_text: replyText,
                     tutor_reply_image_b64: imgB64
                 });
@@ -111,7 +139,7 @@ export default function TutorDashboard() {
                     setSubmittingReply(false);
                     return;
                 }
-                await updateQuestionStatus(selectedQuestion.id, tutorIdInput, 'in_progress', {
+                await updateQuestionStatus(selectedQuestion.id, 'in_progress', {
                     meeting_url: meetingUrl
                 });
                 alert('生徒へURLを送信し、マッチング完了しました！通話終了後に完了してください。');
@@ -130,18 +158,18 @@ export default function TutorDashboard() {
         if (!selectedQuestion) return;
         if (window.confirm('通話を終了し、「解決済み」に移行してよろしいですか？')) {
             try {
-                await updateQuestionStatus(selectedQuestion.id, tutorIdInput, 'resolved');
+                await updateQuestionStatus(selectedQuestion.id, 'resolved');
                 alert('実績が加算されました！');
                 setActiveTab('completed');
                 setSelectedQuestion(null);
                 fetchQuestions();
-            } catch (e) {
+            } catch {
                 alert('完了処理エラー');
             }
         }
     };
 
-    const getRequestIcon = (type: string) => {
+    const getRequestIcon = (type: string = '') => {
         if (type?.includes('ビデオ')) return <Video className="w-5 h-5 text-indigo-600 inline" />;
         if (type?.includes('音声')) return <Phone className="w-5 h-5 text-green-600 inline" />;
         return <ImageIcon className="w-5 h-5 text-orange-600 inline" />;
@@ -182,8 +210,11 @@ export default function TutorDashboard() {
                     <Link href="/" className="text-gray-500 hover:text-black font-bold transition-colors">← Q-Snap トップ</Link>
                     <h1 className="text-xl font-black tracking-tight text-gray-900 border-l-2 border-gray-200 pl-4 hidden md:block">講師システム</h1>
                 </div>
-                <div className="bg-green-100 border-2 border-green-200 px-4 py-1.5 rounded-full text-sm font-extrabold text-green-800 flex items-center shadow-sm">
-                    <span className="w-2.5 h-2.5 bg-green-500 rounded-full mr-2"></span> {tutorIdInput || 'TUTOR'}
+                <div className="flex items-center space-x-3">
+                    <button onClick={handleLogout} className="text-sm font-bold text-gray-500 hover:text-black">出る</button>
+                    <div className="bg-green-100 border-2 border-green-200 px-4 py-1.5 rounded-full text-sm font-extrabold text-green-800 flex items-center shadow-sm">
+                        <span className="w-2.5 h-2.5 bg-green-500 rounded-full mr-2"></span> {tutorIdInput || 'TUTOR'}
+                    </div>
                 </div>
             </div>
 
@@ -216,7 +247,7 @@ export default function TutorDashboard() {
                                 >
                                     <div className="flex items-center space-x-4 flex-1 min-w-0">
                                         <div className={`flex-shrink-0 w-12 h-12 md:w-14 md:h-14 border-2 rounded-xl flex items-center justify-center overflow-hidden ${selectedQuestion?.id === q.id ? 'bg-white border-indigo-200' : 'bg-gray-100 border-gray-200'}`}>
-                                            {q.image_b64 ? <img src={q.image_b64} className="w-full h-full object-cover" /> : getRequestIcon(q.request_type)}
+                                            {q.image_b64 ? <img src={q.image_b64} alt="" className="w-full h-full object-cover" /> : getRequestIcon(q.request_type)}
                                         </div>
                                         <div className="flex-1 min-w-0 pr-2">
                                             <div className="flex items-center space-x-2 mb-1">
@@ -226,9 +257,6 @@ export default function TutorDashboard() {
                                             <p className={`font-black text-sm md:text-base truncate leading-tight ${activeTab === 'completed' ? 'text-gray-500' : 'text-gray-900'}`}>{q.request_type}</p>
                                         </div>
                                     </div>
-                                    <button onClick={(e) => handleDelete(e, q.id)} className="text-gray-300 hover:text-red-500 transition-colors p-2 shrink-0">
-                                        <Trash2 className="w-5 h-5" />
-                                    </button>
                                 </div>
                             ))
                         )}
@@ -255,7 +283,7 @@ export default function TutorDashboard() {
                                 {selectedQuestion.image_b64 && (
                                     <div
                                         className="md:w-2/5 bg-gray-900 flex items-center justify-center min-h-[150px] cursor-pointer group relative"
-                                        onClick={() => setEnlargedImage(selectedQuestion.image_b64)}
+                                        onClick={() => setEnlargedImage(selectedQuestion.image_b64 ?? null)}
                                     >
                                         <img src={selectedQuestion.image_b64} className="w-full h-full object-contain max-h-[300px] group-hover:opacity-70 transition-opacity" alt="生徒がアップロードした問題プレビュー" />
                                         <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">

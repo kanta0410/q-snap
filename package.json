@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./test/register.mjs --experimental-strip-types --test src/lib/*.test.ts"
   },
   "dependencies": {
     "@stripe/stripe-js": "^8.8.0",
@@ -15,7 +16,7 @@
     "browser-image-compression": "^2.0.2",
     "dotenv": "^17.3.1",
     "lucide-react": "^0.575.0",
-    "next": "16.1.6",
+    "next": "^16.4.6",
     "pg": "^8.18.0",
     "react": "19.2.3",
     "react-dom": "19.2.3",
@@ -27,7 +28,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.1.6",
+    "eslint-config-next": "^16.4.6",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

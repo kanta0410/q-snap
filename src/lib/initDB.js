@@ -1,18 +1,27 @@
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+/* eslint-disable @typescript-eslint/no-require-imports */
 require("dotenv").config({ path: ".env.local" });
 const { Client } = require("pg");
+
+// Keep this in step with src/lib/pgSsl.ts. Production always verifies TLS.
+function postgresSsl() {
+    const url = process.env.POSTGRES_URL || "";
+    const production = process.env.NODE_ENV === "production";
+    if (production) return { rejectUnauthorized: true };
+    if (process.env.POSTGRES_SSL_NO_VERIFY === "1") return { rejectUnauthorized: false };
+    if (/localhost|127\.0\.0\.1/.test(url)) return undefined;
+    return { rejectUnauthorized: true };
+}
 
 async function initDB() {
     const client = new Client({
         connectionString: process.env.POSTGRES_URL,
-        ssl: { rejectUnauthorized: false },
+        ssl: postgresSsl(),
     });
 
     try {
         await client.connect();
         console.log("Connected to Postgres!");
 
-        // Create qsnap_users table
         await client.query(`
       CREATE TABLE IF NOT EXISTS qsnap_users (
         id VARCHAR(255) PRIMARY KEY,
@@ -26,7 +35,6 @@ async function initDB() {
     `);
         console.log("qsnap_users created");
 
-        // Create qsnap_questions table
         await client.query(`
       CREATE TABLE IF NOT EXISTS qsnap_questions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -47,8 +55,19 @@ async function initDB() {
     `);
         console.log("qsnap_questions created");
 
+        await client.query(`
+      CREATE TABLE IF NOT EXISTS qsnap_stripe_events (
+        event_id VARCHAR(255) PRIMARY KEY,
+        student_id VARCHAR(255) NOT NULL,
+        minutes INT NOT NULL,
+        created_at TIMESTAMP DEFAULT NOW()
+      );
+    `);
+        console.log("qsnap_stripe_events created");
+
     } catch (err) {
-        console.error("DB Init Error:", err);
+        console.error("DB Init Error");
+        console.error(err && err.code ? err.code : "failed");
     } finally {
         await client.end();
     }
