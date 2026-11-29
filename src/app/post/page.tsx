@@ -2,11 +2,8 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { Send, UploadCloud, Image as ImageIcon, Phone, Video, CreditCard, Clock, Loader2, List, CheckCircle, UserCircle, RefreshCcw, KeyRound } from 'lucide-react';
-import { loadStripe } from '@stripe/stripe-js';
-import { loginStudent, getStudentUsageData, submitQuestion, fetchMyQuestions, recordStripePurchase } from '@/app/actions';
+import { loginStudent, getStudentUsageData, submitQuestion, fetchMyQuestions, getCurrentSession, getStudentProfile, logout } from '@/app/actions';
 import { compressImageToBase64 } from '@/lib/utils';
-
-const stripePromise = loadStripe(process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY || 'pk_test_dummy');
 
 export default function PostQuestionForm() {
     const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -16,7 +13,14 @@ export default function PostQuestionForm() {
     const [userId, setUserId] = useState<string>('');
     const [remainingMinutes, setRemainingMinutes] = useState<number>(0);
     const [viewState, setViewState] = useState<'form' | 'list'>('form');
-    const [myQuestions, setMyQuestions] = useState<any[]>([]);
+    const [myQuestions, setMyQuestions] = useState<{
+        id: string;
+        status: string;
+        request_type: string;
+        tutor_reply_text?: string | null;
+        meeting_url?: string | null;
+        tutor_reply_image_b64?: string | null;
+    }[]>([]);
 
     const [topic, setTopic] = useState('');
     const [grade, setGrade] = useState('中1');
@@ -34,31 +38,62 @@ export default function PostQuestionForm() {
 
         try {
             const user = await loginStudent(studentIdInput, studentPasswordInput);
+            if (!user.ok) {
+                alert('ログインできません');
+                return;
+            }
             setUserId(user.id);
             setGrade(user.grade);
             setRemainingMinutes(user.remaining_minutes);
+            setStudentPasswordInput('');
             setIsGradeAutoAssigned(true);
             setIsLoggedIn(true);
-        } catch (e: any) {
-            alert(`ログイン失敗: ${e.message}`);
+        } catch {
+            alert('ログインできません');
         }
     };
 
-    const loadData = async () => {
-        if (!isLoggedIn) return;
-        try {
-            const qs = await fetchMyQuestions(userId);
-            setMyQuestions(qs);
-            const mins = await getStudentUsageData(userId);
-            setRemainingMinutes(mins);
-        } catch (e) { console.error(e); }
+    const handleLogout = async () => {
+        await logout();
+        setIsLoggedIn(false);
+        setUserId('');
+        setMyQuestions([]);
     };
 
     useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            const session = await getCurrentSession();
+            if (cancelled || session?.role !== 'student') return;
+            const profile = await getStudentProfile();
+            if (cancelled) return;
+            setUserId(profile.id);
+            setGrade(profile.grade);
+            setRemainingMinutes(profile.remaining_minutes);
+            setIsGradeAutoAssigned(true);
+            setIsLoggedIn(true);
+        })().catch(() => undefined);
+        return () => { cancelled = true; };
+    }, []);
+
+    useEffect(() => {
         if (!isLoggedIn) return;
-        loadData(); // Initial load
-        const interval = setInterval(loadData, 5000);
-        return () => clearInterval(interval);
+        let cancelled = false;
+        const load = async () => {
+            try {
+                const qs = await fetchMyQuestions();
+                const mins = await getStudentUsageData();
+                if (cancelled) return;
+                setMyQuestions(qs);
+                setRemainingMinutes(mins);
+            } catch (e) { console.error(e); }
+        };
+        load();
+        const interval = setInterval(load, 5000);
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
     }, [isLoggedIn]);
 
     const isOverLimit = remainingMinutes <= 0;
@@ -67,33 +102,39 @@ export default function PostQuestionForm() {
         try {
             const response = await fetch('/api/checkout_sessions', { method: 'POST' });
             const data = await response.json();
-
-            if (data.id) {
-                const stripe = await stripePromise;
-                const result = await (stripe as any)?.redirectToCheckout({ sessionId: data.id });
-                if (result?.error) alert(`決済エラー: ${result.error.message}`);
-            } else {
-                alert('【Stripe連動確認】\n現在有効なAPIキーが設定されていないため、モック動作を行います。');
-                await recordStripePurchase(userId, 60);
-                await loadData();
+            if (!response.ok || typeof data.url !== 'string' || !data.url.startsWith('https://checkout.stripe.com/')) {
+                alert('決済を開始できません。ログインの期限が切れているか、決済の設定が未完了です。');
+                return;
             }
-        } catch (err: any) {
-            alert(`サーバー接続エラー: ${err.message}`);
+            window.location.href = data.url;
+        } catch {
+            alert('決済を開始できませんでした。');
         }
     };
 
     useEffect(() => {
-        if (typeof window !== 'undefined') {
-            const urlParams = new URLSearchParams(window.location.search);
-            if (urlParams.get('checkout') === 'success' && isLoggedIn) {
-                alert('追加チケットの購入が完了しました！持ち時間が1時間追加されました。');
-                recordStripePurchase(userId, 60).then(() => {
-                    loadData();
-                    window.history.replaceState({}, document.title, window.location.pathname);
-                });
+        if (!isLoggedIn || typeof window === 'undefined') return;
+        const urlParams = new URLSearchParams(window.location.search);
+        const checkout = urlParams.get('checkout');
+        if (checkout !== 'success' && checkout !== 'canceled') return;
+        let cancelled = false;
+        (async () => {
+            if (checkout === 'canceled') {
+                alert('決済はキャンセルされました。持ち時間は増えていません。');
+            } else {
+                alert('支払いを受け付けました。確認が終わると持ち時間が追加されます。');
+                for (let i = 0; i < 6 && !cancelled; i++) {
+                    try {
+                        const mins = await getStudentUsageData();
+                        if (!cancelled) setRemainingMinutes(mins);
+                    } catch { /* 反映を待つ */ }
+                    await new Promise((resolve) => setTimeout(resolve, 2000));
+                }
             }
-        }
-    }, [isLoggedIn, userId]);
+            if (!cancelled) window.history.replaceState({}, document.title, window.location.pathname);
+        })();
+        return () => { cancelled = true; };
+    }, [isLoggedIn]);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -111,17 +152,19 @@ export default function PostQuestionForm() {
         try {
             const base64Img = await compressImageToBase64(imageFile);
 
-            await submitQuestion(userId, grade, requestType, base64Img);
+            await submitQuestion(requestType, base64Img);
 
-            await loadData(); // Reload minutes and questions
+            const mins = await getStudentUsageData();
+            setRemainingMinutes(mins);
+            setMyQuestions(await fetchMyQuestions());
 
             setViewState('list');
             setTopic('');
             setImageFile(null);
             setLoading(false);
 
-        } catch (err: any) {
-            alert(`通信エラー: ${err.message}`);
+        } catch (err) {
+            alert(err instanceof Error ? err.message : '通信エラー');
             setLoading(false);
         }
     };
@@ -172,6 +215,7 @@ export default function PostQuestionForm() {
                     <Link href="/" className="font-black text-indigo-700 text-xl tracking-tighter hover:text-indigo-900">Q-Snap</Link>
                     <div className="flex items-center space-x-3 md:space-x-4">
                         <span className="text-xs md:text-sm font-extrabold text-gray-500 border-r-2 border-gray-300 pr-3 md:pr-4">ID: {userId}</span>
+                        <button onClick={handleLogout} className="text-xs font-bold text-gray-500 hover:text-black">出る</button>
                         <button onClick={() => setViewState('form')} className="bg-black hover:bg-gray-800 text-white font-extrabold px-4 sm:px-6 py-2.5 sm:py-3 rounded-xl transition-all shadow-md active:scale-95 text-xs sm:text-sm">
                             ＋ 新しい質問
                         </button>
@@ -248,6 +292,7 @@ export default function PostQuestionForm() {
                 <Link href="/" className="font-black text-indigo-700 text-xl tracking-tighter hover:text-indigo-900">Q-Snap</Link>
                 <div className="flex items-center space-x-3 md:space-x-4">
                     <span className="text-xs md:text-sm font-extrabold text-gray-500 border-r-2 border-gray-300 pr-3 md:pr-4">ID: {userId}</span>
+                    <button onClick={handleLogout} className="text-xs font-bold text-gray-500 hover:text-black">出る</button>
                     <div className="flex items-center space-x-2 md:space-x-3 bg-white px-3 py-2 md:px-5 md:py-2.5 rounded-xl md:rounded-2xl border-2 border-gray-200 shadow-sm cursor-pointer hover:bg-gray-100 active:scale-95 transition-all" onClick={() => setViewState('list')}>
                         <List className="w-4 h-4 md:w-5 md:h-5 text-indigo-700" />
                         <span className="text-xs md:text-sm font-black text-gray-800">マイリスト</span>
